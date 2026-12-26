@@ -113,7 +113,7 @@ Python LapDiff_inference.py
   --pose_aware_selection `
   --use_geometric_pose `
   --rotation_interval 50 `
-  --stop_synthetic_at_step 300 `
+  --stop_synthetic_at_step 250 `
   --image_weight 0.25 `
   --text_weight 0.75 `
   --high_freq_target 0.0 `
