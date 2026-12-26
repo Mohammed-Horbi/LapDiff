@@ -109,7 +109,7 @@ Evaluate the anonymized images using:
 - **Utility:** Gender, age, and race classification accuracy/F1.
 - **Realism:** Fréchet Inception Distance (FID).
 
-Use the same evaluation protocol and test split to reproduce the reported comparisons.
+<!-- Use the same evaluation protocol and test split to reproduce the reported comparisons.-->
 
 <!--
 ## Paper
