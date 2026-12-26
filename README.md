@@ -122,8 +122,8 @@ Python LapDiff_inference.py
   --low_freq_target 0.0 `
   --low_freq_synthetic 0.45 `
   --low_freq_prediction 0.55 `
-  --scs_masking no_scs ` or one of these (strong, moderate, mild)
-  --scs_mode full or one of these (prefix, suffix, random, middle)
+  --scs_masking strong ` or one of these (no_scs, moderate, mild)
+  --scs_mode prefix or one of these (full, suffix, random, middle)
 ```
 
 ### Step 3 — Evaluate Results
