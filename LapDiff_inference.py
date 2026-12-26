@@ -143,7 +143,7 @@ from transformers import CLIPProcessor, CLIPModel
 import lpips
 from tqdm import tqdm
 from torchvision.utils import make_grid
-from unet_cond_Matriyoshka import Unet
+from unet_cond_SCS import Unet
 from vae import VAE
 from linear_noise_scheduler import LinearNoiseScheduler
 import argparse
