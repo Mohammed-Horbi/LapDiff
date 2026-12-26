@@ -66,7 +66,7 @@ pip install -r requirements.txt
 
 ## Dataset Preparation
 
-Obtain the [MTF] (https://drive.google.com/drive/folders/1uERP_FbNAqkMJ7Wy6cI6V8Op8QONsODP) dataset through its authorized distribution source and organize the images and demographic annotations according to the repository's dataset-loading configuration.
+Obtain the [MTF dataset](https://drive.google.com/drive/folders/1uERP_FbNAqkMJ7Wy6cI6V8Op8QONsODP) through its authorized distribution source and organize the images and demographic annotations according to the repository's dataset-loading configuration.
 
 The experiments use:
 
