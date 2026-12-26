@@ -99,7 +99,32 @@ Run the Online DM using the generated prototype bank. For the main LapDiff confi
 - Adaptive image-conditioning weights: **0.25**.
 - Optional strong SCS: progressive **128 → 256 → 512** retained dimensions, using **prefix masking**.
 
-Save the resulting anonymized images in the configured results directory.
+Here is a sample of parameters:
+```bash
+Python LapDiff_inference.py
+  --k_prototypes 25 `
+  --use_level_weights `
+  --pyramid_levels 3 `
+  --fusion_frequency 5 `
+  --latent_fusion `
+  --no_target_fusion `
+  --rotate_prototypes `
+  --dynamic_prototype_rotation `
+  --pose_aware_selection `
+  --use_geometric_pose `
+  --rotation_interval 50 `
+  --stop_synthetic_at_step 300 `
+  --image_weight 0.25 `
+  --text_weight 0.75 `
+  --high_freq_target 0.0 `
+  --high_freq_synthetic 0.75 `
+  --high_freq_prediction 0.25 `
+  --low_freq_target 0.0 `
+  --low_freq_synthetic 0.45 `
+  --low_freq_prediction 0.55 `
+  --scs_masking no_scs ` or one of these (strong, moderate, mild)
+  --scs_mode full or one of these (prefix, suffix, random, middle)
+```
 
 ### Step 3 — Evaluate Results
 
