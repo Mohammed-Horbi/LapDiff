@@ -143,21 +143,23 @@ from transformers import CLIPProcessor, CLIPModel
 import lpips
 from tqdm import tqdm
 from torchvision.utils import make_grid
-from unet_cond_base import Unet
+from unet_cond_Matriyoshka import Unet
 from vae import VAE
 from linear_noise_scheduler import LinearNoiseScheduler
 import argparse
+import csv
+import json
 
 parser = argparse.ArgumentParser()
 parser.add_argument('-t', '--text_weight', type=float, default=1.0, help='Weight for text conditioning (0.0-1.0)')
 parser.add_argument('-i', '--image_weight', type=float, default=None, 
                     help='Weight for image conditioning (0.0-1.0). If not set, computed as 1.0 - text_weight. '
                          'For --no_target_fusion, recommended: 0.3-0.5 (target guidance via CLIP embeddings)')
-parser.add_argument('--k_prototypes', type=int, default=5, 
-                    help='Number of synthetic prototypes per class. Higher K = more diversity but slower generation. '
-                         'Recommended: 5 (fast), 8 (balanced), 10 (maximum diversity)')
-parser.add_argument('--adaptive_k', action='store_true', help='Use fewer prototypes for rare classes (saves memory)')
-parser.add_argument('--min_k', type=int, default=2, help='Minimum K for adaptive mode (for very rare classes, default: 2)')
+parser.add_argument('--scs_masking', type=str, default='no_scs', help='no_scs: LapDiff without SCS masking, otherwise specify masking strategy, such as strong uses 128, moderate uses 256, or mild uses 512')                         
+parser.add_argument('--scs_mode', type=str, default='full', help='full: SCS without masking, otherwise specify placing strategy of mask, such as prefix, middle, suffix, or random')
+parser.add_argument('--k_prototypes', type=int, default=25,
+                    help='Maximum prototype cap per class. Actual K is determined adaptively by class size: '
+                         '<15 images→5, 15-30→10, 30-60→15, 60-100→20, >100→25 prototypes')
 parser.add_argument('--pyramid_levels', type=int, default=3, help='Number of Laplacian pyramid levels for frequency fusion')
 parser.add_argument('--fusion_frequency', type=int, default=10, help='Apply pyramid fusion every N steps (1=every step, 10=every 10 steps). Higher=faster but less fusion.')
 parser.add_argument('--prototype_steps', type=int, default=500, help='Number of diffusion steps for prototype generation (lower = faster, less quality)')
@@ -182,6 +184,12 @@ parser.add_argument('--low_freq_target', type=float, default=0.05, help='Target 
 parser.add_argument('--low_freq_synthetic', type=float, default=0.45, help='Synthetic weight for low-frequency levels (demographic preservation)')
 parser.add_argument('--low_freq_prediction', type=float, default=0.50, help='Prediction weight for low-frequency levels (balanced quality)')
 
+parser.add_argument('--experiment_seed', type=int, default=42, help='Seed for reproducible prototype selection')
+parser.add_argument('--direct_sr_fusion', action='store_true',
+                    help='Direct real-target + synthetic prototype Laplacian fusion, WITHOUT online reverse diffusion')
+parser.add_argument('--inspect_trajectory', action='store_true',
+                    help='Diagnostic mode: save all scheduler and post-fusion frames for first image with CSV; stop after first batch')
+
 parser.add_argument('--generate_prototypes', action='store_true', help='Generate and save synthetic prototypes (offline phase)')
 parser.add_argument('--prototype_dir', type=str, default='synthetic_prototypes', help='Directory to save/load prototypes')
 
@@ -203,7 +211,7 @@ parser.add_argument('--dynamic_prototype_rotation', action='store_true',
 parser.add_argument('--rotation_interval', type=int, default=50,
                     help='Number of denoising steps before switching to next prototype. '
                          'Shorter interval = more diversity, less synthetic dominance. '
-                         'Recommended: K=5→50 steps, K=8→40 steps, K=10→33 steps. Only used with --dynamic_prototype_rotation.')
+                         'Recommended: K=5→100 steps, K=10→50 steps, K=15→33 steps, K=20-25→25 steps. Only used with --dynamic_prototype_rotation.')
 parser.add_argument('--adaptive_synthetic_decay', action='store_true',
                     help='Gradually reduce synthetic weight during denoising (strong early for anonymization, weak late for quality). '
                          'Prevents synthetic face from dominating final output while maintaining privacy.')
@@ -227,6 +235,27 @@ parser.add_argument('--no_target_fusion', action='store_true',
                          '(3) Simpler fusion (only synthetic + prediction)')
 
 args = parser.parse_args()
+
+if args.inspect_trajectory and args.direct_sr_fusion:
+    parser.error("--inspect_trajectory requires online diffusion; remove --direct_sr_fusion")
+
+if args.direct_sr_fusion:
+    random.seed(args.experiment_seed)
+    np.random.seed(args.experiment_seed)
+    torch.manual_seed(args.experiment_seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.experiment_seed)
+
+if args.direct_sr_fusion:
+    if args.no_target_fusion:
+        raise ValueError("Direct S/R fusion requires the target pyramid. REMOVE --no_target_fusion.")
+    if not args.use_level_weights:
+        raise ValueError("Direct S/R frequency ablation requires --use_level_weights.")
+    if abs(args.high_freq_prediction) > 1e-9 or abs(args.low_freq_prediction) > 1e-9:
+        raise ValueError("Direct S/R fusion requires both prediction weights to be 0.")
+    if args.generate_prototypes:
+        raise ValueError("Use an existing prototype library; remove --generate_prototypes for a diffusion-free run.")
+    print("DIRECT S/R FUSION: No online UNet inference or diffusion scheduler will be executed.")
 
 # ============================================================================
 # ARGUMENT VALIDATION
@@ -343,10 +372,9 @@ if args.privacy_preset:
     # Override target weight if using no_target_fusion
     if args.no_target_fusion:
         args.w_target = 0.0
-        # Renormalize synthetic + prediction
-        total = args.w_synthetic + args.w_prediction
-        args.w_synthetic /= total
-        args.w_prediction /= total
+        # Use uniform equal weights for synthetic and prediction
+        args.w_synthetic = 0.5
+        args.w_prediction = 0.5
     
     print(f"\n{'='*80}")
     if args.no_target_fusion:
@@ -372,10 +400,9 @@ else:
     # Override target weight if using no_target_fusion
     if args.no_target_fusion:
         args.w_target = 0.0
-        # Renormalize synthetic + prediction
-        total = args.w_synthetic + args.w_prediction
-        args.w_synthetic /= total
-        args.w_prediction /= total
+        # Use uniform equal weights for synthetic and prediction
+        args.w_synthetic = 0.5
+        args.w_prediction = 0.5
     
     # Validate manual weights sum to 1.0
     weight_sum = args.w_target + args.w_synthetic + args.w_prediction
@@ -398,6 +425,7 @@ os.environ['INTEL_EXTENSION_FOR_PYTORCH_CPU_FALLBACK'] = '1'
 
 if torch.cuda.is_available():
     device = torch.device("cuda")
+    torch.backends.cudnn.benchmark = True
     print("CUDA is available. Using GPU.")
 elif torch.xpu.is_available():
     import intel_extension_for_pytorch as ipex
@@ -415,6 +443,16 @@ else:
 def _sync():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+
+def timed_block_start():
+    _sync()
+    return time.perf_counter()
+
+
+def timed_block_end(start_time):
+    _sync()
+    return time.perf_counter() - start_time
 
 
 def build_laplacian_pyramid(image, levels=3):
@@ -631,6 +669,8 @@ def fuse_pyramids(target_pyramid, synthetic_pyramid, prediction_pyramid,
     return reconstruct_from_pyramid(fused_pyramid)
 
 
+_mediapipe_face_mesh = None  # Module-level singleton to avoid re-spawning TFLite threads per call
+
 def extract_head_pose_mediapipe(image_pil):
     """
     Extract accurate head pose angles (yaw, pitch, roll) using MediaPipe Face Mesh.
@@ -642,86 +682,88 @@ def extract_head_pose_mediapipe(image_pil):
         import mediapipe as mp
         import cv2
         
-        mp_face_mesh = mp.solutions.face_mesh
+        global _mediapipe_face_mesh
+        if _mediapipe_face_mesh is None:
+            # Create once; reusing avoids re-spawning TFLite thread pool on every image,
+            # which was causing ~2x denoising slowdown after the first image.
+            _mediapipe_face_mesh = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=True,
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.5
+            )
+        face_mesh = _mediapipe_face_mesh
         
         # Convert PIL to numpy (RGB)
         img_np = np.array(image_pil)
         
-        # Initialize Face Mesh
-        with mp_face_mesh.FaceMesh(
-            static_image_mode=True,
-            max_num_faces=1,
-            refine_landmarks=True,
-            min_detection_confidence=0.5
-        ) as face_mesh:
+        # Process image
+        results = face_mesh.process(img_np)
+        
+        if results.multi_face_landmarks:
+            # Get 3D landmarks
+            landmarks = results.multi_face_landmarks[0]
             
-            # Process image
-            results = face_mesh.process(img_np)
+            # Key facial points for pose estimation
+            h, w = img_np.shape[:2]
             
-            if results.multi_face_landmarks:
-                # Get 3D landmarks
-                landmarks = results.multi_face_landmarks[0]
+            # Define 6 key points for PnP pose estimation
+            # Nose tip, chin, left eye corner, right eye corner, left mouth corner, right mouth corner
+            image_points = np.array([
+                (landmarks.landmark[1].x * w, landmarks.landmark[1].y * h),      # Nose tip
+                (landmarks.landmark[152].x * w, landmarks.landmark[152].y * h),  # Chin
+                (landmarks.landmark[33].x * w, landmarks.landmark[33].y * h),    # Left eye corner
+                (landmarks.landmark[263].x * w, landmarks.landmark[263].y * h),  # Right eye corner
+                (landmarks.landmark[61].x * w, landmarks.landmark[61].y * h),    # Left mouth corner
+                (landmarks.landmark[291].x * w, landmarks.landmark[291].y * h)   # Right mouth corner
+            ], dtype="double")
+            
+            # 3D model points (generic face model in cm)
+            model_points = np.array([
+                (0.0, 0.0, 0.0),          # Nose tip
+                (0.0, -6.3, -1.2),        # Chin
+                (-4.3, 3.2, -1.8),        # Left eye corner
+                (4.3, 3.2, -1.8),         # Right eye corner
+                (-2.9, -2.8, -1.2),       # Left mouth corner
+                (2.9, -2.8, -1.2)         # Right mouth corner
+            ])
+            
+            # Camera internals (approximate)
+            focal_length = w
+            center = (w/2, h/2)
+            camera_matrix = np.array([
+                [focal_length, 0, center[0]],
+                [0, focal_length, center[1]],
+                [0, 0, 1]
+            ], dtype="double")
+            
+            dist_coeffs = np.zeros((4,1))
+            
+            # Solve PnP to get rotation vector
+            success, rotation_vector, translation_vector = cv2.solvePnP(
+                model_points, image_points, camera_matrix, dist_coeffs,
+                flags=cv2.SOLVEPNP_ITERATIVE
+            )
+            
+            if success:
+                # Convert rotation vector to rotation matrix
+                rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
                 
-                # Key facial points for pose estimation
-                h, w = img_np.shape[:2]
+                # Extract Euler angles from rotation matrix
+                # Calculate yaw, pitch, roll
+                sy = np.sqrt(rotation_matrix[0,0]**2 + rotation_matrix[1,0]**2)
+                singular = sy < 1e-6
                 
-                # Define 6 key points for PnP pose estimation
-                # Nose tip, chin, left eye corner, right eye corner, left mouth corner, right mouth corner
-                image_points = np.array([
-                    (landmarks.landmark[1].x * w, landmarks.landmark[1].y * h),      # Nose tip
-                    (landmarks.landmark[152].x * w, landmarks.landmark[152].y * h),  # Chin
-                    (landmarks.landmark[33].x * w, landmarks.landmark[33].y * h),    # Left eye corner
-                    (landmarks.landmark[263].x * w, landmarks.landmark[263].y * h),  # Right eye corner
-                    (landmarks.landmark[61].x * w, landmarks.landmark[61].y * h),    # Left mouth corner
-                    (landmarks.landmark[291].x * w, landmarks.landmark[291].y * h)   # Right mouth corner
-                ], dtype="double")
+                if not singular:
+                    pitch = np.arctan2(-rotation_matrix[2,0], sy) * 180 / np.pi
+                    yaw = np.arctan2(rotation_matrix[1,0], rotation_matrix[0,0]) * 180 / np.pi
+                    roll = np.arctan2(rotation_matrix[2,1], rotation_matrix[2,2]) * 180 / np.pi
+                else:
+                    pitch = np.arctan2(-rotation_matrix[2,0], sy) * 180 / np.pi
+                    yaw = np.arctan2(-rotation_matrix[1,2], rotation_matrix[1,1]) * 180 / np.pi
+                    roll = 0
                 
-                # 3D model points (generic face model in cm)
-                model_points = np.array([
-                    (0.0, 0.0, 0.0),          # Nose tip
-                    (0.0, -6.3, -1.2),        # Chin
-                    (-4.3, 3.2, -1.8),        # Left eye corner
-                    (4.3, 3.2, -1.8),         # Right eye corner
-                    (-2.9, -2.8, -1.2),       # Left mouth corner
-                    (2.9, -2.8, -1.2)         # Right mouth corner
-                ])
-                
-                # Camera internals (approximate)
-                focal_length = w
-                center = (w/2, h/2)
-                camera_matrix = np.array([
-                    [focal_length, 0, center[0]],
-                    [0, focal_length, center[1]],
-                    [0, 0, 1]
-                ], dtype="double")
-                
-                dist_coeffs = np.zeros((4,1))
-                
-                # Solve PnP to get rotation vector
-                success, rotation_vector, translation_vector = cv2.solvePnP(
-                    model_points, image_points, camera_matrix, dist_coeffs,
-                    flags=cv2.SOLVEPNP_ITERATIVE
-                )
-                
-                if success:
-                    # Convert rotation vector to rotation matrix
-                    rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
-                    
-                    # Extract Euler angles from rotation matrix
-                    # Calculate yaw, pitch, roll
-                    sy = np.sqrt(rotation_matrix[0,0]**2 + rotation_matrix[1,0]**2)
-                    singular = sy < 1e-6
-                    
-                    if not singular:
-                        pitch = np.arctan2(-rotation_matrix[2,0], sy) * 180 / np.pi
-                        yaw = np.arctan2(rotation_matrix[1,0], rotation_matrix[0,0]) * 180 / np.pi
-                        roll = np.arctan2(rotation_matrix[2,1], rotation_matrix[2,2]) * 180 / np.pi
-                    else:
-                        pitch = np.arctan2(-rotation_matrix[2,0], sy) * 180 / np.pi
-                        yaw = np.arctan2(-rotation_matrix[1,2], rotation_matrix[1,1]) * 180 / np.pi
-                        roll = 0
-                    
-                    return np.array([yaw, pitch, roll])
+                return np.array([yaw, pitch, roll])
     
     except ImportError:
         print("⚠️  MediaPipe not installed. Install with: pip install mediapipe")
@@ -776,96 +818,131 @@ def extract_head_pose_hopenet(image_pil, pose_model=None):
     return extract_head_pose_mediapipe(image_pil)
 
 
-def select_pose_aware_prototype_geometric(target_img, prototype_poses, device):
+def select_pose_aware_prototype_geometric(target_img, prototype_poses, device, top_n=5, cached_pose=None):
     """
-    Select prototype based on geometric pose similarity (yaw, pitch, roll).
-    
-    Uses L2 distance in pose angle space instead of CLIP semantic similarity.
-    This ensures better distribution across prototypes with different head orientations.
-    
+    Select a prototype based on geometric pose similarity (yaw, pitch, roll).
+
+    Finds the top-N closest prototypes by L2 distance in pose-angle space, then
+    randomly samples one from that pool. This balances pose-matching accuracy with
+    diversity (avoids always picking the exact same prototype for similar targets).
+
     Args:
         target_img: Target image tensor (B, C, H, W) in range [-1, 1]
         prototype_poses: List of K pose vectors [yaw, pitch, roll]
         device: torch device
-    
+        top_n: Candidate pool size. Clamped to min(top_n, K) automatically.
+        cached_pose: Pre-computed pose array [yaw, pitch, roll] (skips FaceMesh call when provided).
+
     Returns:
         selected_idx: Index of the selected prototype (0 to K-1)
-        distance: Pose distance with selected prototype
+        distance: Pose distance of the selected prototype
     """
-    # Convert target to PIL for pose extraction
-    target_pil = transforms.ToPILImage()((target_img[0].cpu() + 1) / 2)
-    
-    # Extract target pose
-    target_pose = extract_head_pose_hopenet(target_pil)
-    
+    if cached_pose is not None:
+        target_pose = cached_pose
+    else:
+        # Cache miss: FaceMesh may have been shut down after precompute.
+        # Use neutral pose (frontal face) as a safe fallback instead of
+        # restarting the TFLite thread pool during denoising.
+        target_pose = np.array([0.0, 0.0, 0.0])
+
     # Compute L2 distance to each prototype pose
     distances = []
     for proto_pose in prototype_poses:
         if proto_pose is None:
             distances.append(float('inf'))
         else:
-            # L2 distance in angle space
-            distance = np.linalg.norm(target_pose - proto_pose)
-            distances.append(distance)
-    
-    # Select prototype with minimum distance
-    selected_idx = int(np.argmin(distances))
-    min_distance = distances[selected_idx]
-    
-    return selected_idx, min_distance
+            distances.append(np.linalg.norm(target_pose - proto_pose))
+
+    # Top-N nearest → sorted pool (closest first); start at rank-0, cycle during denoising
+    distances_arr = np.array(distances)
+    n_finite = int(np.sum(np.isfinite(distances_arr)))
+    top_n_actual = max(1, min(top_n, n_finite))
+    top_indices = list(np.argsort(distances_arr)[:top_n_actual])  # rank-0 = best match
+    selected_idx = int(top_indices[0])  # Start with rank-0 (closest pose)
+
+    return selected_idx, distances[selected_idx], top_indices
 
 
-def select_pose_aware_prototype_clip(target_img, prototype_clip_embeddings, clip_model, processor, device):
+def select_pose_aware_prototype_clip(target_img, prototype_clip_embeddings, clip_model, processor, device, top_n=5):
     """
-    Select the best matching prototype from K options based on CLIP semantic similarity.
-    
-    WARNING: CLIP embeddings tend to be biased toward frontal, well-lit faces,
-    causing most images to select the same 1-2 prototypes. Consider using
-    geometric pose matching instead for better prototype distribution.
-    
+    Select a prototype from K options based on CLIP semantic similarity.
+
+    Finds the top-N most similar prototypes by cosine similarity, then randomly
+    samples one from that pool. This reduces the frontal-face bias of pure argmax
+    while still favouring semantically close prototypes.
+
+    WARNING: CLIP embeddings can be biased toward frontal, well-lit faces.
+    Prefer --use_geometric_pose for better prototype distribution.
+
     Args:
         target_img: Target image tensor (B, C, H, W) in range [-1, 1]
         prototype_clip_embeddings: List of K CLIP embeddings (each normalized)
         clip_model: CLIP model for computing target embedding
         processor: CLIP processor for preprocessing
         device: torch device
-    
+        top_n: Candidate pool size. Clamped to min(top_n, K) automatically.
+
     Returns:
         selected_idx: Index of the selected prototype (0 to K-1)
-        similarity_score: Cosine similarity score with selected prototype
+        similarity_score: Cosine similarity of the selected prototype
     """
     # Convert target from [-1, 1] to PIL image for CLIP processor
     target_pil = transforms.ToPILImage()((target_img[0].cpu() + 1) / 2)
-    
+
     # Compute CLIP embedding for target
     inputs = processor(images=target_pil, return_tensors="pt").to(device)
     with torch.no_grad():
         target_features = clip_model.get_image_features(**inputs)
         target_embedding = F.normalize(target_features, p=2, dim=-1)
-    
+
     # Compute cosine similarity with each prototype
     similarities = []
     for proto_emb in prototype_clip_embeddings:
         proto_emb = proto_emb.to(device)
-        # Cosine similarity (already normalized, so just dot product)
-        similarity = torch.sum(target_embedding * proto_emb).item()
-        similarities.append(similarity)
-    
-    # Select prototype with highest similarity
-    selected_idx = int(np.argmax(similarities))
-    similarity_score = similarities[selected_idx]
-    
-    return selected_idx, similarity_score
+        similarities.append(torch.sum(target_embedding * proto_emb).item())
+
+    # Top-N most similar → sorted pool (highest first); start at rank-0, cycle during denoising
+    similarities_arr = np.array(similarities)
+    top_n_actual = max(1, min(top_n, len(similarities_arr)))
+    top_indices = list(np.argsort(similarities_arr)[::-1][:top_n_actual])  # rank-0 = best match
+    selected_idx = int(top_indices[0])  # Start with rank-0 (most similar)
+
+    return selected_idx, similarities[selected_idx], top_indices
 
 
 # Alias for backward compatibility
 select_pose_aware_prototype = select_pose_aware_prototype_clip
 
 
+def get_adaptive_k(num_images, max_k=25):
+    """
+    Return the number of prototypes to generate based on class size tiers.
+    Larger classes get more prototypes for better pose/appearance diversity.
+
+    Tiers:
+        <  15 images → 5 prototypes
+        15–30        → 10 prototypes
+        30–60        → 15 prototypes
+        60–100       → 20 prototypes
+        > 100        → 25 prototypes  (capped at max_k)
+    """
+    if num_images < 15:
+        k = 5
+    elif num_images <= 30:
+        k = 10
+    elif num_images <= 60:
+        k = 15
+    elif num_images <= 100:
+        k = 20
+    else:
+        k = 25
+    return min(k, max_k)
+
+
 def generate_synthetic_prototypes(model, scheduler, vae, textencoder, tokenizer, 
                                    unique_classes, k_generations, time_steps, 
                                    device, scale_factor, pyramid_levels, save_dir,
-                                   prototype_steps=250, adaptive_k=False, min_k=2, class_counts=None,
+                                   prototype_steps=250, class_counts=None,
                                    rotate_prototypes=False, latent_fusion=False, 
                                    clip_model=None, processor=None, pose_aware_selection=False):
     """
@@ -885,16 +962,14 @@ def generate_synthetic_prototypes(model, scheduler, vae, textencoder, tokenizer,
         textencoder: CLIP text encoder
         tokenizer: CLIP tokenizer
         unique_classes: List of unique demographic class strings
-        k_generations: Number of faces to generate and average per class (max K)
+        k_generations: Maximum prototype cap per class. Actual K is computed by get_adaptive_k().
         time_steps: Total number of diffusion timesteps (for scheduler)
         device: torch device
         scale_factor: VAE latent scaling factor
         pyramid_levels: Number of Laplacian pyramid levels
         save_dir: Directory to save prototypes
         prototype_steps: Number of steps to actually use for generation (can be < time_steps for speed)
-        adaptive_k: If True, use fewer prototypes for rare classes
-        min_k: Minimum K for adaptive mode
-        class_counts: Dict mapping class_key to number of images (required if adaptive_k=True)
+        class_counts: Dict mapping class_key to number of images (used to compute adaptive K per class)
         rotate_prototypes: If True, store K distinct prototypes; if False, average into one
         latent_fusion: If True, store latent pyramids; if False, store image pyramids
         clip_model: CLIP model for computing image embeddings (required if pose_aware_selection=True)
@@ -912,10 +987,10 @@ def generate_synthetic_prototypes(model, scheduler, vae, textencoder, tokenizer,
     print(f"Diffusion steps per prototype: {prototype_steps} (reduced from {time_steps} for efficiency)")
     
     if rotate_prototypes:
-        print(f"🔄 K-Rotation ENABLED: Storing {k_generations} distinct prototypes per class (no averaging)")
-        print(f"   → Reduces within-class bias by using different prototypes at different steps")
+        print(f"🔄 K-Rotation ENABLED: Adaptive K (5–25) distinct prototypes per class (no averaging)")
+        print(f"   → Larger classes get more prototypes for better pose/appearance diversity")
     else:
-        print(f"📊 Averaging ENABLED: Generating {k_generations} faces, averaging into 1 prototype per class")
+        print(f"📊 Averaging ENABLED: Adaptive K faces per class, averaging into 1 prototype")
     
     if latent_fusion:
         print(f"⚡ Latent-space fusion ENABLED: Storing latent pyramids (4x32x32)")
@@ -929,10 +1004,13 @@ def generate_synthetic_prototypes(model, scheduler, vae, textencoder, tokenizer,
         print(f"🎯 Pose-Aware Selection ENABLED: Computing CLIP embeddings for intelligent prototype matching")
         print(f"   → Will select prototype with highest pose similarity to target (+5-7% utility expected)")
     
-    if adaptive_k:
-        print(f"🎯 Adaptive K enabled: max K={k_generations}, min K={min_k}")
-        print(f"   (Rare classes use fewer prototypes to save memory)")
-    
+    print(f"📊 Adaptive K tiers (max cap={k_generations}):")
+    print(f"    < 15 images →  5 prototypes")
+    print(f"   15–30 images → 10 prototypes")
+    print(f"   30–60 images → 15 prototypes")
+    print(f"  60–100 images → 20 prototypes")
+    print(f"   > 100 images → 25 prototypes")
+
     print("="*80 + "\n")
     
     os.makedirs(save_dir, exist_ok=True)
@@ -943,13 +1021,10 @@ def generate_synthetic_prototypes(model, scheduler, vae, textencoder, tokenizer,
     for class_idx, class_key in enumerate(tqdm(unique_classes, desc="Generating prototypes")):
         print(f"\nProcessing class {class_idx+1}/{len(unique_classes)}: {class_key}")
         
-        # Determine K for this class
-        if adaptive_k and class_counts:
-            num_images = class_counts.get(class_key, 0)
-            current_k = min(k_generations, max(min_k, num_images // 2))
-            print(f"  Class has {num_images} images → using K={current_k} prototypes")
-        else:
-            current_k = k_generations
+        # Determine K for this class using adaptive tier scheme
+        num_images = class_counts.get(class_key, 0) if class_counts else 0
+        current_k = get_adaptive_k(num_images, max_k=k_generations)
+        print(f"  Class has {num_images} images → adaptive K={current_k} prototypes")
         
         # Generate k faces for this class
         generated_faces = []
@@ -1117,7 +1192,7 @@ def generate_synthetic_prototypes(model, scheduler, vae, textencoder, tokenizer,
 # MAIN EXECUTION
 # ============================================================================
 Image_size = 128
-batch_size = 8
+batch_size = 4
 time_steps = 500
 num_steps = time_steps
 
@@ -1127,8 +1202,9 @@ num_steps = time_steps
 print("\n" + "="*80)
 print("DONOR-FREE, TRAINING-FREE FACE ANONYMIZATION FRAMEWORK")
 print("="*80)
-print(f"Text weight: {args.text_weight}")
-print(f"K prototypes for fusion: {args.k_prototypes}")
+print("Conditioning schedule: image 0.25→0.20→0.15→0.10→0.05 per 100 denoising steps")
+print("Conditioning schedule: text  0.75→0.80→0.85→0.90→0.95 per 100 denoising steps")
+print(f"K prototypes for fusion: adaptive tiers (5/10/15/20/25, cap={args.k_prototypes})")
 print(f"Laplacian pyramid levels: {args.pyramid_levels}")
 print(f"Fusion frequency: every {args.fusion_frequency} steps")
 
@@ -1146,17 +1222,15 @@ if args.latent_fusion:
 
 if args.rotate_prototypes:
     print(f"\n🔄 K-ROTATION: ENABLED (reduces within-class bias)")
-    print(f"   → Uses {args.k_prototypes} distinct prototypes per class")
-    if args.dynamic_prototype_rotation:
-        print(f"   → Dynamic rotation every {args.rotation_interval} steps (reduces synthetic dominance)")
+    print(f"   → Adaptive K (5–25) distinct prototypes per class based on class size")
+    if args.pose_aware_selection:
+        method = "Geometric (yaw/pitch/roll)" if args.use_geometric_pose else "CLIP semantic similarity"
+        print(f"   → Pose-aware selection: {method}")
+        print(f"   → Top-5 pool ranked by similarity; cycles rank-0→rank-4 every {args.rotation_interval} steps")
+    elif args.dynamic_prototype_rotation:
+        print(f"   → Dynamic random rotation every {args.rotation_interval} steps (reduces synthetic dominance)")
     else:
         print(f"   → Static rotation every 100 steps")
-    
-    if args.pose_aware_selection:
-        if args.use_geometric_pose:
-            print(f"   → Geometric pose matching (yaw/pitch/roll) for prototype selection")
-        else:
-            print(f"   → CLIP-based pose matching for prototype selection")
 
 if args.adaptive_synthetic_decay:
     decay_type = "EXPONENTIAL (rapid drop)" if args.exponential_decay else "LINEAR (gradual)"
@@ -1229,18 +1303,23 @@ elif args.no_target_fusion:
     print(f"  image_weight: {image_weight:.2f} (target guidance via CLIP)\n")
 
 dir_path = os.path.dirname(__file__)
-dataset_name_pretrained_Diff = 'Celebahq_MTF_4_32_32_Batch64_Latent_ImgText_ImageRandomWeight'
-dataset_name_pretrained_VAE = 'Celebahq_MTF_4_32_32_Batch128'
+dataset_name_pretrained_Diff = 'models'
+dataset_name_pretrained_VAE = 'models'
 
-dataset_name = 'Celebahq_MTF_4_32_32_Batch64_Latent_ImgText_ImageRandomWeight'
+dataset_name = 'MTF_Generated'
 
 # Build folder name with frequency weights if level-dependent weights are enabled
-folder_name = f"MTF128_imgW_{np.round(image_weight,3)}_k{args.k_prototypes}_pyr{args.pyramid_levels}"
+folder_name = f"MTF128_imgW_{np.round(image_weight,3)}_kadaptive_pyr{args.pyramid_levels}"
 if args.use_level_weights:
     # Add frequency weights to folder name: hs=high_synthetic, hp=high_prediction, ls=low_synthetic, lp=low_prediction
     folder_name += f"_hs{args.high_freq_synthetic:.2f}_hp{args.high_freq_prediction:.2f}_ls{args.low_freq_synthetic:.2f}_lp{args.low_freq_prediction:.2f}"
 
-Save_monitoring_path = os.path.join(dir_path, dataset_name, f"monitoring_Anony_Original_ConvNext_temp/Testing_{time_steps}_steps_Laplacian_Pyramid/{folder_name}")
+if args.direct_sr_fusion:
+    folder_name += (f"_DirectSR_ht{args.high_freq_target:.2f}"
+                    f"_lt{args.low_freq_target:.2f}")
+# Keep Gaussian-initialized results separate from the original clean-latent baseline.
+folder_name += f"_{args.scs_masking}_{args.scs_mode}"
+Save_monitoring_path = os.path.join(dir_path, dataset_name, f"Testing_{time_steps}_steps_Laplacian_Pyramid_Matriyoshka_Syn300/{folder_name}")
 
 if not os.path.exists(Save_monitoring_path):
     if not os.path.exists(os.path.join(dir_path, dataset_name)):
@@ -1249,9 +1328,40 @@ if not os.path.exists(Save_monitoring_path):
 
 scale_factor = 1
 
-Data_dir = "C:/M_ali"
-MTF_Train_data_dir = os.path.join(Data_dir + "/MTF/Face_Recognition/non_classified/image", "test")
-MTF_Text_data_dir = os.path.join(Data_dir + "/MTF/Face_Recognition/non_classified/prompt", "test")
+
+def _save_trajectory_frame(latent, filename, vae, scale_factor):
+    """Save a single VAE-decoded diagnostic frame; never modify the sampling latent."""
+    with torch.no_grad():
+        decoded = vae.decode(latent.detach().float() / scale_factor)
+        decoded = ((decoded.clamp(-1.0, 1.0) + 1.0) / 2.0).cpu()
+        torchvision.utils.save_image(decoded, str(filename))
+
+
+def _write_trajectory_overview(directory, timesteps):
+    """Compact before/after contact sheet for ~25 representative steps."""
+    from PIL import Image, ImageOps, ImageDraw
+    selected = list(range(len(timesteps)))
+    stride = max(1, (len(selected) + 24) // 25)
+    selected = selected[::stride]
+    if selected[-1] != len(timesteps)-1:
+        selected.append(len(timesteps)-1)
+    cell_w, cell_h = 160, 190
+    canvas = Image.new('RGB', (2*cell_w, cell_h*len(selected)), 'white')
+    draw = ImageDraw.Draw(canvas)
+    for row, j in enumerate(selected):
+        t = int(timesteps[j])
+        for col, part in enumerate(('before', 'after')):
+            fn = directory / f'step_{j:03d}_t{t:03d}_{part}.png'
+            with Image.open(fn) as im:
+                tile = im.convert('RGB').resize((128,128))
+                canvas.paste(tile, (col*cell_w+16, row*cell_h+26))
+            draw.text((col*cell_w+8, row*cell_h+5),
+                      f't={t} | {part}', fill='black')
+    canvas.save(directory / 'trajectory_overview.png')
+
+Data_dir = "D:/Crises_groupFinal/LapDiff"
+MTF_Train_data_dir = os.path.join(Data_dir, "Data/test/image")
+MTF_Text_data_dir = os.path.join(Data_dir, "Data/test/prompt")
 
 print('Data path: ', MTF_Text_data_dir)
 
@@ -1421,9 +1531,9 @@ t = torch.randint(0, 1000, (1,)).to(device)
 cond = torch.randn(1, 77, 768).to(device)
 
 # %%
-if os.path.exists(os.path.join(dir_path, dataset_name_pretrained_VAE,'vae_autoencoder_ckpt.pth')):        
+if os.path.exists(os.path.join(dir_path, dataset_name_pretrained_VAE,'vae_autoencoder.pth')):        
     vae.load_state_dict(torch.load(os.path.join(dir_path, dataset_name_pretrained_VAE,
-                                                'vae_autoencoder_ckpt.pth'), map_location=device))
+                                                'vae_autoencoder.pth'), map_location=device, weights_only=True))
     vae.eval()                   
     vae.float()                  
     for param in vae.parameters():
@@ -1439,7 +1549,7 @@ else:
     
 if os.path.exists(os.path.join(dir_path, dataset_name_pretrained_Diff, 'ddpm_500_Light.pth')):
     checkpoint = torch.load(os.path.join(dir_path, dataset_name_pretrained_Diff,
-                                                'ddpm_500_Light.pth'), map_location='cpu')
+                                                'ddpm_500_Light.pth'), map_location='cpu', weights_only=False)
     from collections import OrderedDict
 
     state_dict = checkpoint['model_state_dict']
@@ -1462,7 +1572,7 @@ else:
 # Prototypes are image_weight-independent! Generated once from text prompts only
 # Store in a shared location based on K, pyramid_levels, and prototype_steps
 prototype_base_dir = os.path.join(dir_path, dataset_name, 'shared_synthetic_prototypes')
-prototype_config_name = f'k{args.k_prototypes}_pyr{args.pyramid_levels}_steps{args.prototype_steps}'
+prototype_config_name = f'kadaptive_pyr{args.pyramid_levels}_steps{args.prototype_steps}'
 if args.latent_fusion:
     prototype_config_name += '_latent'
 prototype_save_dir = os.path.join(prototype_base_dir, prototype_config_name)
@@ -1473,6 +1583,12 @@ print(f"📦 Prototype Configuration: {prototype_config_name}")
 print(f"📂 Prototype Directory: {prototype_save_dir}")
 print(f"💡 Note: Prototypes are image_weight-independent (reusable across experiments)")
 print(f"{'='*80}\n")
+
+if args.direct_sr_fusion and not os.path.exists(prototype_library_path):
+    raise FileNotFoundError(
+        f"Prototype bank missing: {prototype_library_path}. "
+        "Generate/recover the bank separately before direct S/R fusion."
+    )
 
 if args.generate_prototypes or not os.path.exists(prototype_library_path):
     print("\n🔄 Generating synthetic prototypes (OFFLINE PHASE)...")
@@ -1515,8 +1631,6 @@ if args.generate_prototypes or not os.path.exists(prototype_library_path):
         pyramid_levels=args.pyramid_levels,
         save_dir=prototype_save_dir,
         prototype_steps=args.prototype_steps,
-        adaptive_k=args.adaptive_k,
-        min_k=args.min_k,
         class_counts=class_counts,
         rotate_prototypes=args.rotate_prototypes,
         latent_fusion=args.latent_fusion,
@@ -1526,7 +1640,7 @@ if args.generate_prototypes or not os.path.exists(prototype_library_path):
     )
 else:
     print(f"\n✓ Loading existing prototype library from: {prototype_library_path}")
-    prototype_library = torch.load(prototype_library_path, map_location='cpu')
+    prototype_library = torch.load(prototype_library_path, map_location='cpu', weights_only=False)
     print(f"  Loaded {len(prototype_library)} prototypes")
     
     # Validate pose-aware selection requirements
@@ -1603,6 +1717,7 @@ def organize_images_by_class(dataloader):
 
 def sample_with_img(model, scheduler, vae, text_weight=None):
     model.eval()
+
     
     all_latents = []
     all_prompts = []
@@ -1610,8 +1725,45 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
     
     # Organize images by class first
     class_images = organize_images_by_class(train_dataloader)
-    
+
+    # -------------------------------------------------------------------------
+    # PRE-COMPUTE all target image poses upfront (before any denoising starts).
+    # This concentrates all FaceMesh / TFLite work into a single preprocessing
+    # burst, after which the TFLite thread pool is allowed to fully idle.  The
+    # result: every denoising batch runs without competing TFLite threads and
+    # achieves consistent throughput (no fast-batch-0 / slow-batch-1+ pattern).
+    # -------------------------------------------------------------------------
+    _precomputed_target_poses = {}
+    if args.pose_aware_selection and args.use_geometric_pose:
+        print("\nPre-computing target image poses for all images (once, upfront)...")
+        for _cls_key, _img_list in class_images.items():
+            if _cls_key not in prototype_library or prototype_library[_cls_key].get('pose_angles') is None:
+                continue
+            for (_img_tensor, _prompt, _img_name, _person_id) in _img_list:
+                _img_pil = transforms.ToPILImage()(
+                    ((_img_tensor.cpu().float().clamp(-1, 1) + 1) / 2).clamp(0, 1)
+                )
+                _precomputed_target_poses[_img_name] = extract_head_pose_mediapipe(_img_pil)
+        # Explicitly CLOSE the FaceMesh singleton so TFLite/XNNPACK shuts down its
+        # thread pool entirely.  A sleep alone is not sufficient after 1000+ rapid
+        # calls — threads are maximally warm and will spinlock for many seconds.
+        global _mediapipe_face_mesh
+        if _mediapipe_face_mesh is not None:
+            try:
+                _mediapipe_face_mesh.close()
+            except Exception:
+                pass
+            _mediapipe_face_mesh = None
+        print(f"  \u2713 Pre-computed {len(_precomputed_target_poses)} poses. "
+              f"FaceMesh closed \u2014 TFLite threads terminated.")
+        import time as _time_mod
+        _time_mod.sleep(0.5)  # Brief OS reschedule pause
+        print("  \u2713 Starting inference.\n")
+
     im_size = Image_size // 2 ** sum([True, True])
+    step_values = torch.linspace(time_steps - 1, 0, num_steps, dtype=torch.long).tolist()
+    step_batch_tensors = [torch.tensor([int(step)], device=device) for step in step_values]
+    step_scalar_tensors = [torch.tensor(int(step), device=device) for step in step_values]
     
     start_batch = 0
 
@@ -1628,9 +1780,34 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
             print(data['image_names'][0])
             print("Loaded existing data.")
 
+    def get_conditioning_weights(timestep):
+        if timestep >= 400:
+            active_image_weight = 0.25
+        elif timestep >= 300:
+            active_image_weight = 0.20
+        elif timestep >= 200:
+            active_image_weight = 0.15
+        elif timestep >= 100:
+            active_image_weight = 0.10
+        else:
+            active_image_weight = 0.05
+
+        active_text_weight = 1.0 - active_image_weight
+        return active_text_weight, active_image_weight
+
     progress_bar = tqdm(train_dataloader)
     
     for batch_idx, (_, _, txt_original, batch_img_names, indexed_tokens, att_mask) in enumerate(progress_bar):
+        if args.inspect_trajectory and batch_idx > 0:
+            break  # One diagnostic batch; saves only its first image.
+        batch_wall_start = timed_block_start()
+        setup_time = 0.0
+        prototype_time = 0.0
+        clip_time = 0.0
+        denoise_time = 0.0
+        save_time = 0.0
+
+        setup_start = timed_block_start()
         batch_images = []
         if batch_idx < start_batch:
             continue
@@ -1702,6 +1879,7 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                 latent_z = vae_output[0].to(device) * scale_factor
             else:
                 latent_z = vae_output.to(device) * scale_factor
+        setup_time += timed_block_end(setup_start)
         
         # ============================================================================
         # ONLINE PHASE: Laplacian Pyramid Fusion During Reverse Diffusion
@@ -1714,7 +1892,9 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
             print(f"{'='*80}")
             print(f"Fusion Mode: {'2-way (synthetic + prediction)' if args.no_target_fusion else '3-way (target + synthetic + prediction)'}")
             print(f"Fusion Space: {'Latent (4×32×32)' if args.latent_fusion else 'Image (3×128×128)'}")
-            print(f"Prototype Strategy: {'K-rotation (K={args.k_prototypes})' if args.rotate_prototypes else 'Averaging'}")
+            print(f"Prototype Strategy: {'K-rotation (adaptive K=5–25)' if args.rotate_prototypes else 'Averaging'}")
+            print(f"Conditioning Schedule: image 0.25→0.20→0.15→0.10→0.05 per 100 denoising steps")
+            print(f"Conditioning Schedule: text  0.75→0.80→0.85→0.90→0.95 per 100 denoising steps")
             if args.rotate_prototypes and args.pose_aware_selection:
                 if args.use_geometric_pose:
                     print(f"Prototype Selection: 🎯 Pose-Aware (Geometric: Yaw/Pitch/Roll)")
@@ -1727,8 +1907,8 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                 print(f"   → Reduces synthetic dominance by using multiple prototypes")
             print(f"Pyramid Levels: {args.pyramid_levels}")
             print(f"Fusion Frequency: Every {args.fusion_frequency} steps")
-            print(f"Text Weight: {args.text_weight:.2f}")
-            print(f"Image Weight: {args.image_weight:.2f}")
+            print(f"Text Weight Schedule: 0.75 → 0.80 → 0.85 → 0.90 → 0.95")
+            print(f"Image Weight Schedule: 0.25 → 0.20 → 0.15 → 0.10 → 0.05")
             if args.use_level_weights:
                 print(f"\nFrequency-Dependent Weights:")
                 print(f"  High-freq: target={args.high_freq_target:.2f}, synthetic={args.high_freq_synthetic:.2f}, prediction={args.high_freq_prediction:.2f}")
@@ -1755,6 +1935,9 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
         # Support both K-rotation (multiple prototypes) and averaging (single prototype)
         batch_synthetic_pyramids = []
         batch_prototype_indices = []  # For K-rotation: track which prototype to use at each step
+        batch_pose_pools = []         # For pose-aware cycling: ranked top-N pool per image
+        batch_pose_pool_cursors = []  # Current rank position in each image's pose pool
+        prototype_start = timed_block_start()
         
         for idx, prompt in enumerate(txt_original):
             class_key = clean_prompt(prompt, wrap=False)
@@ -1772,34 +1955,54 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                     
                     # Choose selection method: geometric pose or CLIP embeddings
                     if args.use_geometric_pose and prototype_library[class_key].get('pose_angles') is not None:
-                        # Geometric pose matching (recommended for better distribution)
-                        selected_k, distance = select_pose_aware_prototype_geometric(
+                        # Geometric pose matching: rank top-min(5,K) by ascending distance; start rank-0
+                        # Use pre-computed pose when available to avoid calling FaceMesh during the loop.
+                        _cached_pose = _precomputed_target_poses.get(batch_img_names[idx])
+                        selected_k, distance, pose_pool = select_pose_aware_prototype_geometric(
                             target_img,
                             prototype_library[class_key]['pose_angles'],
-                            device
+                            device,
+                            top_n=min(5, k_count),
+                            cached_pose=_cached_pose
                         )
                         if batch_idx == 0 and idx < 4:  # Log for first few images
-                            print(f"  Image {idx}: Selected prototype {selected_k}/{k_count-1} (pose distance: {distance:.2f}°)")
-                    
+                            print(f"  Image {idx}: Selected prototype {selected_k}/{k_count-1} "
+                                  f"(pose dist: {distance:.2f}°, pool={pose_pool}, cycling every {args.rotation_interval} steps)")
+
                     elif prototype_library[class_key].get('clip_embeddings') is not None:
-                        # CLIP-based selection (semantic similarity, may be biased)
-                        selected_k, similarity = select_pose_aware_prototype_clip(
+                        # CLIP-based selection: rank top-min(5,K) by descending similarity; start rank-0
+                        selected_k, similarity, pose_pool = select_pose_aware_prototype_clip(
                             target_img,
                             prototype_library[class_key]['clip_embeddings'],
                             clip_model,
                             processor,
-                            device
+                            device,
+                            top_n=min(5, k_count)
                         )
                         if batch_idx == 0 and idx < 4:  # Log for first few images
-                            print(f"  Image {idx}: Selected prototype {selected_k}/{k_count-1} (CLIP similarity: {similarity:.4f})")
+                            print(f"  Image {idx}: Selected prototype {selected_k}/{k_count-1} "
+                                  f"(CLIP sim: {similarity:.4f}, pool={pose_pool}, cycling every {args.rotation_interval} steps)")
                     else:
-                        # Fallback to random if no embeddings/poses available
+                        # Fallback: single random prototype, no pool cycling
                         selected_k = np.random.randint(0, k_count)
+                        pose_pool = [selected_k]
                         if batch_idx == 0 and idx < 4:
                             print(f"  Image {idx}: Selected prototype {selected_k}/{k_count-1} (random - no pose data)")
+
+                    batch_pose_pools.append(pose_pool)
+                    # First half: pick uniformly at random from pool[1..N-1] (non-best candidates)
+                    # Second half: lock to pool[0] (best match)
+                    if len(pose_pool) > 1:
+                        cursor_start = int(np.random.randint(1, len(pose_pool)))  # random in [1, N-1]
+                    else:
+                        cursor_start = 0
+                    selected_k = int(pose_pool[cursor_start])
+                    batch_pose_pool_cursors.append(cursor_start)
                 else:
                     # Random selection (original behavior)
                     selected_k = np.random.randint(0, k_count)
+                    batch_pose_pools.append(None)       # No pose pool for random selection
+                    batch_pose_pool_cursors.append(0)
                 
                 batch_prototype_indices.append((class_key, selected_k, k_count))
                 batch_synthetic_pyramids.append(prototype_library[class_key]['pyramids'][selected_k])
@@ -1821,9 +2024,94 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                 for img_idx in range(len(batch_synthetic_pyramids))
             ], dim=0)
             synthetic_pyramid.append(level_batch)
+        prototype_time += timed_block_end(prototype_start)
+
+        # DIRECT S/R FREQUENCY ABLATION: bypass UNet and scheduler entirely.
+        if args.direct_sr_fusion:
+            assert target_pyramid is not None, "Target pyramid is required for S/R fusion"
+            assert args.latent_fusion, "Direct mode currently expects --latent_fusion"
+            with torch.no_grad():
+                fused_levels = []
+                for level_idx in range(args.pyramid_levels):
+                    if level_idx < args.pyramid_levels - 1:
+                        wt, ws = args.high_freq_target, args.high_freq_synthetic
+                    else:
+                        wt, ws = args.low_freq_target, args.low_freq_synthetic
+                    fused_levels.append(
+                        wt * target_pyramid[level_idx] + ws * synthetic_pyramid[level_idx]
+                    )
+                fused_latent = reconstruct_from_pyramid(fused_levels)
+                final_images = vae.decode(fused_latent / scale_factor).clamp(-1, 1)
+                output_uint8 = (((final_images + 1) / 2) * 255).to(torch.uint8).cpu()
+
+            for sample_idx, img_name in enumerate(batch_img_names):
+                person_id = os.path.splitext(os.path.basename(img_name))[0].split('_')[0]
+                person_folder = os.path.join(Save_monitoring_path, 'Generated_images', person_id)
+                os.makedirs(person_folder, exist_ok=True)
+                new_name = os.path.splitext(img_name)[0] + '_gen_0.png'
+                output_image = torchvision.transforms.ToPILImage()(
+                    output_uint8[sample_idx]
+                )
+
+                # Save inside the identity folder
+                output_image.save(
+                    os.path.join(person_folder, new_name)
+                )
+
+                # Save again in the general experiment folder
+                output_image.save(
+                    os.path.join(Save_monitoring_path, new_name)
+                )
+
+                output_image.close()
+            all_latents.append(fused_latent.detach().cpu())
+            all_prompts.extend(txt_original)
+            all_image_names.extend(batch_img_names)
+            latents_save_path = os.path.join(Save_monitoring_path, 'all_latents_with_meta.pt')
+            torch.save({
+                'latents': torch.cat(all_latents, dim=0),
+                'prompts': all_prompts,
+                'image_names': all_image_names
+            }, latents_save_path)
+            print(f"[DIRECT S/R] Batch {batch_idx+1}: saved {len(batch_img_names)} images; no reverse diffusion.")
+            continue
         
-        # Initialize from target latent
-        xt = latent_z.clone()
+        # Gaussian initialization for full conditional online reverse diffusion.
+        # Original target image remains available through CLIP image conditioning.
+        # Set random seeds
+
+        xt = torch.randn_like(latent_z)
+
+        inspect_this_batch = args.inspect_trajectory and batch_idx == 0
+        if inspect_this_batch:
+            from pathlib import Path
+            trajectory_dir = Path(Save_monitoring_path) / 'online_500_step_trajectory'
+            trajectory_dir.mkdir(parents=True, exist_ok=True)
+            trajectory_rows = []
+            trajectory_steps = []
+            torchvision.utils.save_image(
+                ((im_for_vae[:1].detach().clamp(-1, 1) + 1) / 2).cpu(),
+                str(trajectory_dir / 'original_target.png')
+            )
+            _save_trajectory_frame(xt[:1], trajectory_dir / 'initial_gaussian_latent_decode.png', vae, scale_factor)
+            torch.save(xt[:1].detach().cpu(), trajectory_dir / 'initial_latent.pt')
+            with open(trajectory_dir / 'configuration.json', 'w', encoding='utf-8') as fp:
+                json.dump({
+                    'original_filename': os.path.basename(batch_img_names[0]),
+                    'initialization': 'xt = torch.randn_like(latent_z) (Gaussian initial latent)',
+                    'steps': len(step_values),
+                    'fusion_frequency': args.fusion_frequency,
+                    'stop_synthetic_at_step': args.stop_synthetic_at_step,
+                    'latent_fusion': args.latent_fusion,
+                    'no_target_fusion': args.no_target_fusion,
+                    'use_level_weights': args.use_level_weights,
+                    'rotation_interval': args.rotation_interval,
+                    'scs_masking': args.scs_masking,
+                    'scs_mode': args.scs_mode,
+                    'frame_order': 'step_000 is first reverse update (t=499); step_499 is final (t=0)',
+                    'note': 'Frames are VAE decodes of intermediate latents, not predicted clean images.'
+                }, fp, indent=2)
+            print(f'\n[TRAJECTORY] Saving 500 steps for first image to: {trajectory_dir}\n')
         # ============================================================================
         
         # ============================================================================
@@ -1912,7 +2200,8 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
         # ============================================================================
         
         # Process with CLIP
-        inputs = processor(text=txt_original, images=image_latents, return_tensors="pt", truncation=True, padding=True, do_rescale=False).to(device)           
+        clip_start = timed_block_start()
+        inputs = processor(text=txt_original, images=image_latents, return_tensors="pt", truncation=True, padding=True, do_rescale=False).to(device)
         inputs = {k: v.to(device) for k, v in inputs.items()}
         
         pixel_values = F.interpolate(image_latents, size=(224, 224), mode='bilinear', align_corners=False)
@@ -1921,13 +2210,13 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
             outputs = clip_model(**inputs)
             vision_outputs = clip_model.vision_model(pixel_values=pixel_values, output_hidden_states=True)
             img_hidden_states = vision_outputs.hidden_states[-1]
+        clip_time += timed_block_end(clip_start)
         
-        active_text_weight = text_weight
-        active_image_weight = image_weight
-        
-        step_indices = torch.linspace(time_steps - 1, 0, num_steps, dtype=torch.long)
-        for i in tqdm(step_indices, desc="Denoising with Laplacian Fusion"):
-            i = i.item()
+        denoise_start = timed_block_start()
+        for step_idx, i in enumerate(tqdm(step_values, desc="Denoising with Laplacian Fusion")):
+            timestep_batch = step_batch_tensors[step_idx]
+            timestep_scalar = step_scalar_tensors[step_idx]
+            active_text_weight, active_image_weight = get_conditioning_weights(i)
 
             if text_embeddings.shape[0] != img_hidden_states.shape[0]:
                 min_batch = min(text_embeddings.shape[0], img_hidden_states.shape[0])
@@ -1937,6 +2226,9 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                 batch_img_names = batch_img_names[:min_batch]
                 txt_original = txt_original[:min_batch]
                 print(f"⚠️ Batch size mismatch. Truncating to {min_batch}.")
+
+            if batch_idx == 0 and i in [499, 399, 299, 199, 99]:
+                print(f"\n  🎛️ Step {i}: text_weight={active_text_weight:.2f}, image_weight={active_image_weight:.2f}")
             
             # ============================================================================
             # ADAPTIVE LAPLACIAN PYRAMID FUSION
@@ -1950,6 +2242,57 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                 i % args.fusion_frequency == 0  # Periodic fusion based on frequency setting
             )
             
+            # ── POSE-AWARE POOL CYCLING (first half: uniform random top-4, last: best match) ──
+            # Steps 499→(halfway+1): every rotation_interval steps, pick uniformly at
+            #   random from pool[1..N-1] (the non-best top-N candidates).
+            # Step halfway (=last active synthetic step): snap to pool[0] (best match).
+            # Steps (halfway-1)→0: locked at pool[0] — no prototype change.
+            # Note: halfway == stop_synthetic_at_step so pool[0] is used on the final
+            #   synthetic fusion step before the cutoff disables it.
+            if args.pose_aware_selection and args.rotate_prototypes and i > 0:
+                halfway = num_steps // 2
+                needs_restack = False
+                for idx in range(len(batch_prototype_indices)):
+                    pool = batch_pose_pools[idx]
+                    if pool is None or len(pool) <= 1:
+                        continue
+                    class_key, current_k, k_count = batch_prototype_indices[idx]
+
+                    if i > halfway and i % args.rotation_interval == 0:
+                        # First half (strictly above halfway): random from pool[1..N-1]
+                        rand_cursor = int(np.random.randint(1, len(pool)))
+                        batch_pose_pool_cursors[idx] = rand_cursor
+                        new_k = int(pool[rand_cursor])
+                        half_label = f"1st-half rand-rank-{rand_cursor}/{len(pool)-1}"
+                    elif i == halfway and batch_pose_pool_cursors[idx] != 0:
+                        # Transition at halfway: snap to pool[0] (best match).
+                        # This is the last active synthetic step — ensures best prototype
+                        # is the one actually fused before the cutoff.
+                        batch_pose_pool_cursors[idx] = 0
+                        new_k = int(pool[0])
+                        half_label = "transition→rank-0 (best, last synthetic step)"
+                    else:
+                        continue  # Below halfway or non-rotation step: no change
+
+                    if new_k != current_k:
+                        batch_prototype_indices[idx] = (class_key, new_k, k_count)
+                        batch_synthetic_pyramids[idx] = prototype_library[class_key]['pyramids'][new_k]
+                        needs_restack = True
+                        if batch_idx == 0 and idx < 4:
+                            print(f"  🎯 Step {i}: Image {idx} [{half_label}] "
+                                  f"→ prototype {new_k}/{k_count-1}")
+
+                if needs_restack:
+                    synthetic_pyramid = []
+                    for level_idx in range(args.pyramid_levels):
+                        level_batch = torch.stack([
+                            batch_synthetic_pyramids[img_idx][level_idx].squeeze(0)
+                            if batch_synthetic_pyramids[img_idx][level_idx].dim() == 4
+                            else batch_synthetic_pyramids[img_idx][level_idx]
+                            for img_idx in range(len(batch_synthetic_pyramids))
+                        ], dim=0)
+                        synthetic_pyramid.append(level_batch)
+
             # Dynamic prototype rotation during denoising (reduces synthetic dominance)
             if args.dynamic_prototype_rotation and args.rotate_prototypes and apply_fusion and i % args.rotation_interval == 0 and i > 0:
                 # Rotate to different prototypes to add diversity and reduce single-prototype dominance
@@ -1977,8 +2320,10 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                         for img_idx in range(len(batch_synthetic_pyramids))
                     ], dim=0)
                     synthetic_pyramid.append(level_batch)
-            elif args.rotate_prototypes and apply_fusion and i % 100 == 0 and i > 0:
+            elif args.rotate_prototypes and not args.pose_aware_selection and apply_fusion and i % 100 == 0 and i > 0:
                 # Original simple rotation (fallback if dynamic rotation not enabled)
+                # Skipped when --pose_aware_selection is active: pose-matched prototype chosen
+                # at the start must not be overridden by sequential cycling during denoising.
                 for idx, (class_key, current_k, k_count) in enumerate(batch_prototype_indices):
                     new_k = (current_k + 1) % k_count
                     batch_prototype_indices[idx] = (class_key, new_k, k_count)
@@ -1995,13 +2340,74 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                     ], dim=0)
                     synthetic_pyramid.append(level_batch)
             
-            # STEP 1: Predict noise with UNet (standard diffusion step)
-            noise_pred = model(xt, torch.as_tensor(i).unsqueeze(0).to(device), 
-                              text_embeddings.to(device), img_hidden_states, 
-                              active_text_weight, active_image_weight)
+            # SCS Masking and Mode Handling for the dimensionality of active image embeddings and where to start masking.
+            # if args.scs_masking == 'no_scs':
+            #     if args.scs_mode != 'full':
+            #         active_dim = 768  # default full dimension if no SCS masking is applied
+            #         args.scs_mode = 'full'
+            #         print("SCS mode set to full with active_dim =", active_dim)
+            #     else:
+            #         active_dim = 768
+
+            if args.scs_masking == "no_scs":
+                active_dim = 768
+            elif args.scs_masking == 'strong':
+                if timestep_batch > 300:
+                    active_dim = 128
+                elif timestep_batch > 100:
+                    active_dim = 256
+                else:
+                    active_dim = 512
+            elif args.scs_masking == 'moderate':
+                if timestep_batch > 300:
+                    active_dim = 256
+                elif timestep_batch > 100:
+                    active_dim = 512
+                else:
+                    active_dim = 768
+            elif args.scs_masking == 'mild':
+                if timestep_batch > 300:
+                    active_dim = 512
+                else:
+                    active_dim = 768
+            else:
+                raise ValueError(f"Unknown SCS masking strategy: {args.scs_masking}")
+
+
+            # if args.scs_masking == "no_scs":
+            #     active_dim = 768
+
+            # elif args.scs_masking == "strong":
+            #     if i > 300:
+            #         active_dim = 128
+            #     elif i > 100:
+            #         active_dim = 256
+            #     else:
+            #         active_dim = 512
+
+            # elif args.scs_masking == "moderate":
+            #     if i > 300:
+            #         active_dim = 256
+            #     elif i > 100:
+            #         active_dim = 512
+            #     else:
+            #         active_dim = 768
+
+            # elif args.scs_masking == "mild":
+            #     if i > 300:
+            #         active_dim = 512
+            #     else:
+            #         active_dim = 768
+
+            noise_pred = model(xt, timestep_batch,
+                              text_embeddings, img_hidden_states,
+                              active_text_weight, active_image_weight, active_dim=active_dim, mode=scs_mode, mask_on="image")
             
             # STEP 2: Update latent with scheduler (standard formula)
-            xt, x0_pred = scheduler.sample_prev_timestep(xt, noise_pred, torch.as_tensor(i).to(device))
+            xt, x0_pred = scheduler.sample_prev_timestep(xt, noise_pred, timestep_scalar)
+            # Snapshot scheduler update BEFORE any optional pyramid fusion.
+            if inspect_this_batch:
+                pre_fusion_latent = xt[:1].detach().clone()
             
             if apply_fusion:
                 # ====================================================================
@@ -2245,7 +2651,34 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                         print(f"   Location: {vis_save_dir}\n")
                 # ========================================================================
             # If not applying fusion, xt remains as-is from scheduler step
-            
+
+            # Diagnostic only: record BEFORE and AFTER states at EVERY reverse step.
+            # These decodes do not feed back into the model or consume random numbers.
+            if inspect_this_batch:
+                t_index = int(i)
+                pre_path = trajectory_dir / f'step_{step_idx:03d}_t{t_index:03d}_before.png'
+                post_path = trajectory_dir / f'step_{step_idx:03d}_t{t_index:03d}_after.png'
+                _save_trajectory_frame(pre_fusion_latent, pre_path, vae, scale_factor)
+                _save_trajectory_frame(xt[:1], post_path, vae, scale_factor)
+                after_latent = xt[:1].detach()
+                delta = (after_latent - pre_fusion_latent).float()
+                synthetic_active = bool(apply_fusion and (
+                    args.stop_synthetic_at_step is None or t_index >= args.stop_synthetic_at_step
+                ))
+                trajectory_steps.append(t_index)
+                trajectory_rows.append({
+                    'iteration': step_idx,
+                    'timestep': t_index,
+                    'fusion_scheduled': int(bool(apply_fusion)),
+                    'synthetic_active_by_cutoff': int(synthetic_active),
+                    'pre_mean': float(pre_fusion_latent.float().mean().item()),
+                    'pre_std': float(pre_fusion_latent.float().std().item()),
+                    'post_mean': float(after_latent.float().mean().item()),
+                    'post_std': float(after_latent.float().std().item()),
+                    'fusion_delta_rms': float(delta.square().mean().sqrt().item()),
+                    'unet_noise_pred_std': float(noise_pred[:1].detach().float().std().item()),
+                    'scheduler_x0_estimate_std': float(x0_pred[:1].detach().float().std().item()),
+                })
 
             if i == 0:
                 all_latents.append(xt.cpu())
@@ -2336,7 +2769,7 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                 ims = ims.to(torch.uint8)            
                 grid = make_grid(ims, nrow=8)
                 if batch_idx==1:
-                    img = torchvision.transforms.ToPILImage()(ims[6])
+                    img = torchvision.transforms.ToPILImage()(ims[1])
                     img.save(os.path.join(dataset_name, f'samples_img_txt_{time_steps}', 'x0_{}.png'.format(i)))
                 if i == 0:
                     for b, img_name in enumerate(batch_img_names):
@@ -2349,18 +2782,54 @@ def sample_with_img(model, scheduler, vae, text_weight=None):
                         single_img.save(os.path.join(person_folder, f'{new_name}_{i}.png'))
                         single_img.save(os.path.join(Save_monitoring_path, f'{new_name}_{i}.png'))
                         single_img.close()
-        
+
+            denoise_time += timed_block_end(denoise_start)
+
+        if inspect_this_batch:
+            log_file = trajectory_dir / 'trajectory_metrics.csv'
+            with open(log_file, 'w', newline='', encoding='utf-8') as fp:
+                writer = csv.DictWriter(fp, fieldnames=list(trajectory_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(trajectory_rows)
+            _write_trajectory_overview(trajectory_dir, trajectory_steps)
+            print(f'[TRAJECTORY] Saved {len(trajectory_rows)} before/after frame pairs, '
+                  f'{log_file.name}, and trajectory_overview.png')
+
+        save_start = timed_block_start()
         latents_save_path = os.path.join(Save_monitoring_path, 'all_latents_with_meta.pt')
         torch.save({
             "latents": torch.cat(all_latents, dim=0),
             "prompts": all_prompts,
             "image_names": all_image_names
         }, latents_save_path)
+        save_time += timed_block_end(save_start)
+
+        batch_total_time = timed_block_end(batch_wall_start)
+        print(
+            f"\n[TIMING] Batch {batch_idx + 1}: "
+            f"setup={setup_time:.2f}s | prototype={prototype_time:.2f}s | "
+            f"clip={clip_time:.2f}s | denoise={denoise_time:.2f}s | "
+            f"save+cleanup={save_time:.2f}s | total={batch_total_time:.2f}s"
+        )
     
     data = torch.load(latents_save_path)
     print(data['latents'].shape)
     print(data['prompts'][0])
     print(data['image_names'][0])
 
+random.seed(args.experiment_seed)
+np.random.seed(args.experiment_seed)
+torch.manual_seed(args.experiment_seed)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(args.experiment_seed)
+
+# Configure SCS once, outside the denoising loop
+if args.scs_masking == "no_scs":
+    scs_mode = "full"
+elif args.scs_masking in ("strong", "moderate", "mild"):
+    scs_mode = args.scs_mode
+else:
+    raise ValueError(f"Unknown SCS masking: {args.scs_masking}")
 with torch.no_grad():
         sample_with_img(model, scheduler, vae, args.text_weight)
